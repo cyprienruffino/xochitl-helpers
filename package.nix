@@ -6,5 +6,5 @@
 mkXoviExtension {
   pname = "xochitl-helpers";
   version = "0.4.0";
-  src = ./src;
+  src = ./extension;
 }
