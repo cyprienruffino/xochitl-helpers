@@ -1,12 +1,12 @@
-#ifndef RMSDK_TRANSFORMS_H
-#define RMSDK_TRANSFORMS_H
+#ifndef XOCHITL_HELPERS_TRANSFORMS_H
+#define XOCHITL_HELPERS_TRANSFORMS_H
 
 #include <QObject>
 #include <QTransform>
 
 // QTransform values for QML, which can't create them, e.g. to map the pen
 // with xochitl's PenInputSurface.setTransform(). In QML:
-//   import RmSdk
+//   import XochitlHelpers
 //   surface.setTransform(Transforms.identity())
 class Transforms : public QObject
 {

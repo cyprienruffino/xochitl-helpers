@@ -1,5 +1,5 @@
-#ifndef RMSDK_INSPECTOR_H
-#define RMSDK_INSPECTOR_H
+#ifndef XOCHITL_HELPERS_INSPECTOR_H
+#define XOCHITL_HELPERS_INSPECTOR_H
 
 #include <QMetaMethod>
 #include <QMetaObject>
@@ -11,7 +11,7 @@
 // Describes any QObject from QML, using Qt's own metadata: its classes, and
 // their properties, methods and signals with full signatures. For finding out
 // how xochitl's own types work:
-//   import RmSdk
+//   import XochitlHelpers
 //   console.log(Inspector.describe(someItem))
 class Inspector : public QObject
 {

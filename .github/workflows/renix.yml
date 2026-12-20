@@ -15,6 +15,6 @@ jobs:
     uses: cyprienruffino/reNix/.github/workflows/package.yml@master
     with:
       kind: xovi
-      name: "rm-sdk"
-      url: "github:cyprienruffino/rm-sdk"
+      name: "xochitl-helpers"
+      url: "github:cyprienruffino/xochitl-helpers"
     secrets: inherit
