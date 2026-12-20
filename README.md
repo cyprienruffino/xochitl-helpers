@@ -13,7 +13,31 @@ are in [cyps-remarkable-tools](https://github.com/cyprienruffino/cyps-remarkable
 - [rm-input/](rm-input): simulates touches, pen strokes and keys, for
   testing (cyps-remarkable-tools' `rm-input` runs it over SSH).
 
-Apps copy the QML components and headers they use.
+## Using them in an app
+
+Add this repo as a git submodule, which pins the version the app uses:
+
+```sh
+git submodule add https://github.com/cyprienruffino/xochitl-helpers.git
+```
+
+In the app's `CMakeLists.txt`, for the backend's headers:
+
+```cmake
+add_subdirectory(xochitl-helpers)
+target_link_libraries(entry PRIVATE XochitlHelpers::backend)
+```
+
+And in its `application.qrc`, each QML component it uses, beside its own
+`ui/` files (so `main.qml` uses `NativeInk { }` as if it were its own):
+
+```xml
+<file alias="ui/NativeInk.qml">xochitl-helpers/qml/NativeInk.qml</file>
+```
+
+Nix then needs the app's source with its submodules: the flake input
+`git+https://github.com/you/app?submodules=1`. `git submodule update
+--remote` moves an app to the latest helpers.
 
 ## The xovi extension
 
