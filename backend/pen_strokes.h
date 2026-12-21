@@ -10,6 +10,9 @@
 // The digitizer maps straight to the screen on the Paper Pro and the Paper
 // Pro Move: screen pixel = raw value * screen size / axis maximum. The screen
 // size is the tablet's own unless given.
+//
+// Elsewhere than on Linux (an app's backend built for a Mac), there's no
+// digitizer: open() returns false, and feed() still replays events.
 #ifndef RMPEN_PEN_STROKES_H
 #define RMPEN_PEN_STROKES_H
 
@@ -21,11 +24,33 @@
 #include <vector>
 
 #include <fcntl.h>
-#include <linux/input.h>
 #include <sys/ioctl.h>
+#include <sys/time.h>
 #include <unistd.h>
 
+#ifdef __linux__
+#include <linux/input.h>
+#endif
+
 namespace rmpen {
+
+#ifndef __linux__
+// What this reader uses of Linux's input API, with the kernel's values
+struct input_absinfo
+{
+    int value, minimum, maximum, fuzz, flat, resolution;
+};
+struct input_event
+{
+    struct timeval time;
+    unsigned short type, code;
+    int value;
+};
+constexpr unsigned short EV_SYN = 0x00, EV_KEY = 0x01, EV_ABS = 0x03;
+constexpr unsigned short SYN_REPORT = 0;
+constexpr unsigned short ABS_X = 0x00, ABS_Y = 0x01, ABS_PRESSURE = 0x18;
+constexpr unsigned short BTN_TOOL_PEN = 0x140, BTN_TOOL_RUBBER = 0x141, BTN_TOUCH = 0x14a;
+#endif
 
 struct Point
 {
@@ -54,6 +79,11 @@ public:
     // The screen size defaults to the tablet's (screenSize()).
     bool open(int screenWidth = 0, int screenHeight = 0)
     {
+#ifndef __linux__
+        (void)screenWidth;
+        (void)screenHeight;
+        return false;
+#else
         if (screenWidth <= 0 || screenHeight <= 0) {
             screenSize(&screenWidth, &screenHeight);
         }
@@ -76,6 +106,7 @@ public:
             close(fd);
         }
         return false;
+#endif
     }
 
     int fd() const { return m_fd; }
@@ -134,6 +165,7 @@ public:
     }
 
 private:
+#ifdef __linux__
     static bool hasBit(int fd, int type, int bit, int max)
     {
         std::vector<unsigned long> bits(max / (sizeof(long) * CHAR_BIT) + 1);
@@ -142,6 +174,7 @@ private:
         }
         return bits[bit / (sizeof(long) * CHAR_BIT)] & (1UL << (bit % (sizeof(long) * CHAR_BIT)));
     }
+#endif
 
     static float scale(int value, const input_absinfo &axis, int size)
     {

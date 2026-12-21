@@ -21,6 +21,10 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0 // macOS: SO_NOSIGPIPE instead, below
+#endif
+
 #include <cstdint>
 #include <cstring>
 #include <ctime>
@@ -189,6 +193,12 @@ public:
         if (client < 0) {
             return;
         }
+#ifdef SO_NOSIGPIPE
+        // A closed browser tab mustn't kill the backend (macOS has no
+        // MSG_NOSIGNAL)
+        const int yes = 1;
+        setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof yes);
+#endif
         std::string request;
         char buffer[4096];
         // The request line and headers, waiting a moment at most
