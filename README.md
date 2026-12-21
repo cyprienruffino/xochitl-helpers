@@ -1,6 +1,6 @@
 # xochitl-helpers
 
-Building blocks for [AppLoad](https://github.com/asivery/rm-appload) apps
+Assorted helpers for [AppLoad](https://github.com/asivery/rm-appload) apps
 on the reMarkable Paper Pro and Paper Pro Move:
 
 - [extension/](extension): a xovi extension with helpers for xochitl's QML;
