@@ -10,7 +10,7 @@ on the reMarkable Paper Pro and Paper Pro Move:
   protocol (`appload.h`), the pen's strokes (`pen_strokes.h`), sharing files
   over Wi-Fi (`http_share.h`);
 - [rm-input/](rm-input): simulates touches, pen strokes and keys, for
-  testing ([remarkable-tools](https://github.com/cyprienruffino/remarkable-tools)'
+  testing ([remarkable-appload-devtools](https://github.com/cyprienruffino/remarkable-appload-devtools)'
   `rm-input` drives it from a PC).
 
 ## Using them in an app
@@ -77,7 +77,7 @@ run `~/xovi/start`.
 in a notebook, using xochitl's own pen pipeline (`PenInputSurface` and
 `ScenePenInputHandler`, which AppLoad apps can create). It needs the xovi
 extension (above), and falls back to drawing with the mouse elsewhere, e.g. in
-remarkable-tools' `appload-run`.
+remarkable-appload-devtools' `appload-run`.
 
 xochitl draws the ink live but doesn't give the strokes to apps, so the app's
 backend records them from the digitizer with [`backend/pen_strokes.h`](backend/pen_strokes.h)
