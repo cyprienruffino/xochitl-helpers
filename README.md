@@ -1,8 +1,7 @@
 # xochitl-helpers
 
-What runs on a reMarkable Paper Pro or Paper Pro Move for its apps, mainly
-[AppLoad](https://github.com/asivery/rm-appload) apps (the tools on the PC
-are in [cyps-remarkable-tools](https://github.com/cyprienruffino/cyps-remarkable-tools)):
+Building blocks for [AppLoad](https://github.com/asivery/rm-appload) apps
+on the reMarkable Paper Pro and Paper Pro Move:
 
 - [extension/](extension): a xovi extension with helpers for xochitl's QML;
 - [qml/](qml): QML components for an app's frontend: native ink
@@ -11,7 +10,8 @@ are in [cyps-remarkable-tools](https://github.com/cyprienruffino/cyps-remarkable
   protocol (`appload.h`), the pen's strokes (`pen_strokes.h`), sharing files
   over Wi-Fi (`http_share.h`);
 - [rm-input/](rm-input): simulates touches, pen strokes and keys, for
-  testing (cyps-remarkable-tools' `rm-input` runs it over SSH).
+  testing ([remarkable-tools](https://github.com/cyprienruffino/remarkable-tools)'
+  `rm-input` drives it from a PC).
 
 ## Using them in an app
 
@@ -52,7 +52,6 @@ Pro family that adds helpers to xochitl's QML, for AppLoad apps
   explore xochitl's QML;
 - `Logging`: switches Qt logging categories on and off while xochitl runs.
 
-reChords, reScoreable and Dice use it for native ink.
 
 ### Installing the extension
 
@@ -72,21 +71,20 @@ remarkable.xovi.extensions.xochitl-helpers.src = inputs.xochitl-helpers;
 xovi loads extensions when xochitl starts: after installing or updating it,
 run `~/xovi/start`.
 
-It was called rm-sdk (QML module `RmSdk`) until 2026-12-20.
-
 ## Native ink
 
 [`qml/NativeInk.qml`](qml/NativeInk.qml) lets apps write with the pen as fast as
 in a notebook, using xochitl's own pen pipeline (`PenInputSurface` and
 `ScenePenInputHandler`, which AppLoad apps can create). It needs the xovi
-extension (below), and falls back to drawing with the mouse elsewhere, e.g. in
-`appload-run`.
+extension (above), and falls back to drawing with the mouse elsewhere, e.g. in
+remarkable-tools' `appload-run`.
 
 xochitl draws the ink live but doesn't give the strokes to apps, so the app's
 backend records them from the digitizer with [`backend/pen_strokes.h`](backend/pen_strokes.h)
 and passes them to `NativeInk.addScreenStroke()`, which keeps and draws them;
-the eraser end erases the ink it passes over. See Dice & Life's match tracker
-(its notes) for a complete example. `pen_strokes.h` maps the pen to the
+the eraser end erases the ink it passes over.
+[Dice & Life](https://github.com/cyprienruffino/remarkable-dice)'s match
+tracker (its notes) is a complete example. `pen_strokes.h` maps the pen to the
 tablet's own screen, Paper Pro or Move, unless given a size.
 
 Without the extension, `NativeInk` falls back to the pen as a mouse, which
@@ -130,7 +128,7 @@ const std::string url = server.start([](const std::string &path, const std::stri
     }
     return share::Server::Response { "404 Not Found", "text/plain", "Not found" };
 });
-// url: "http://192.168.1.17:8080" (8081 or 8082 if taken), "" if it couldn't listen
+// url: "http://192.168.1.42:8080" (8081 or 8082 if taken), "" if it couldn't listen
 
 // In the backend's poll loop, beside AppLoad's socket (poll skips the -1 of a stopped server):
 pollfd fds[2] = { { appload.fd(), POLLIN, 0 }, { server.fd(), POLLIN, 0 } };
@@ -141,8 +139,7 @@ if (fds[1].revents & POLLIN) {
 ```
 
 A `Response` can set `filename` for the browser to save it rather than show
-it. Keep the handler's paths inside the app's folder: Dice & Life's (its
-match tracker's Share over Wi-Fi) serves `/file/<path>` only for paths under
+it. Keep the handler's paths inside the app's folder: Dice & Life's serves `/file/<path>` only for paths under
 `~/.local/share/dice`, and a page drawn by the browser from a JSON
 endpoint. Tell users to type the `http://`: without it, browsers try `https://`.
 
@@ -171,6 +168,5 @@ desktop-only, and its export menu only targets the cloud and integrations).
 Adding files to xochitl's folder directly only shows them after a restart.
 
 ## Licence
-
 
 MIT: see [LICENSE](LICENSE).
