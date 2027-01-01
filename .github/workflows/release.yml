@@ -1,0 +1,23 @@
+# Publishing a release on GitHub attaches the extension, built for the tablets, to it
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release to build again
+        required: true
+
+jobs:
+  release:
+    uses: cyprienruffino/reNix-devtools/.github/workflows/renix-release.yml@main
+    with:
+      kind: xovi
+      name: xochitl-helpers
+      url: github:cyprienruffino/xochitl-helpers
+      tag: ${{ inputs.tag }}
+      pack: cp "$(out xochitl-helpers)/xochitl-helpers.so" assets/
+    permissions:
+      contents: write
