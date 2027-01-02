@@ -2,8 +2,8 @@
 
 [`backend/http_share.h`](../backend/http_share.h) serves an app's files to browsers on
 the same Wi-Fi, from the backend: a small HTTP server on plain sockets (no
-Qt), polled with AppLoad's socket, answering each request at once through a
-handler of yours. It comes with the tablet's Wi-Fi address (for the URL to
+Qt), answering each request through a handler of yours, either in the
+backend's poll loop or in a thread of its own. It comes with the tablet's Wi-Fi address (for the URL to
 show) and a zip writer, to download everything at once.
 
 ```cpp
@@ -25,6 +25,28 @@ if (fds[1].revents & POLLIN) {
     server.accept();
 }
 ```
+
+## In the background, with uploads
+
+`startInBackground` needs no polling, and gives the handler the whole
+request: POSTs and their bodies too, up to the size given (larger ones get
+413).
+
+```cpp
+const std::string url = server.startInBackground([](const share::Request &request) {
+    if (request.method == "POST" && request.path == "/upload") {
+        save(request.contentType, request.body); // multipart/form-data, for a form with files
+    }
+    return share::Server::Response { "200 OK", "text/html; charset=utf-8", page() };
+}, 32 * 1024 * 1024);
+```
+
+The handler runs in the server's thread, one request at a time: guard what it
+shares with the rest of the backend. `stop()` waits for the one being
+answered. Use this when a request can take long (converting a file), or for
+pages that take files; `start` is enough for the rest.
+
+## Access
 
 Only the people given the address get in. Its key is new each time the
 server starts: the first visit trades it for a cookie and drops it from the

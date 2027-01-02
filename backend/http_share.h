@@ -2,9 +2,10 @@
 // browse them and download them, one by one or all in a zip (Zip below).
 // From xochitl-helpers (backend/http_share.h).
 //
-// Plain sockets, no Qt: the backend polls fd() with AppLoad's socket, and
-// calls accept() when it's readable; each request is answered at once, by
-// the handler given to start():
+// Plain sockets, no Qt. Either the backend polls fd() with AppLoad's socket
+// and calls accept() when it's readable, each request answered at once by the
+// handler given to start(); or startInBackground() does it all in a thread of
+// its own, which takes uploads too.
 //
 // Only the people given the address get in: it carries a key, new each
 // time the server starts, which the first visit trades for a cookie (so the
@@ -16,9 +17,15 @@
 //       return share::Server::Response { "200 OK", "text/html; charset=utf-8", "<h1>Hello</h1>" };
 //   });
 //   // in the poll loop: if (fds[n].revents & POLLIN) server.accept();
+//
+//   const std::string url = server.startInBackground([](const share::Request &request) {
+//       // request.method, path, query, contentType, body; in the server's thread
+//       return share::Server::Response { ... };
+//   }, 32 * 1024 * 1024); // the largest upload
 #pragma once
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -29,19 +36,25 @@
 #include <sys/random.h>
 #endif
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0 // macOS: SO_NOSIGPIPE instead, below
 #endif
 
+#include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <strings.h>
 #include <ctime>
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace share {
@@ -140,11 +153,27 @@ inline std::string urlDecoded(const std::string &text)
 {
     std::string out;
     for (size_t i = 0; i < text.size(); i++) {
-        if (text[i] == '%' && i + 2 < text.size()) {
+        if (text[i] == '%' && i + 2 < text.size() && isxdigit((unsigned char)text[i + 1])
+            && isxdigit((unsigned char)text[i + 2])) {
             out += char(std::stoi(text.substr(i + 1, 2), nullptr, 16));
             i += 2;
         } else {
             out += text[i] == '+' ? ' ' : text[i];
+        }
+    }
+    return out;
+}
+
+// The other way round
+inline std::string urlEncoded(const std::string &text)
+{
+    static const char digits[] = "0123456789ABCDEF";
+    std::string out;
+    for (const unsigned char c : text) {
+        if (c < 0x80 && (isalnum(c) || (c && strchr("-._~", c)))) {
+            out += char(c);
+        } else {
+            out += { '%', digits[c >> 4], digits[c & 15] };
         }
     }
     return out;
@@ -172,6 +201,16 @@ inline std::string randomKey(size_t length = 8)
     return key;
 }
 
+// What a browser asked for
+struct Request {
+    std::string method; // "GET", "POST"
+    std::string path;   // decoded, query apart
+    std::string query;  // "" if none
+    std::string contentType;
+    std::string body;
+};
+
+// Runs in one thread, apart from what startInBackground() does in its own
 class Server {
 public:
     struct Response {
@@ -183,20 +222,102 @@ public:
     // The path asked for (decoded, query apart), and its query ("" if none)
     using Handler = std::function<Response(const std::string &path, const std::string &query)>;
 
+    Server() = default;
+    Server(const Server &) = delete;
+    Server &operator=(const Server &) = delete;
     ~Server() { stop(); }
 
     // Listens on a port (the first free of a few); returns the page's
-    // address, with its key, or "" if it couldn't
+    // address, with its key, or "" if it couldn't. Only GET requests.
     std::string start(Handler handler)
     {
         stop();
+        m_handler = [handler = std::move(handler)](const Request &request) {
+            return request.method == "GET" ? handler(request.path, request.query)
+                                           : Response { "405 Method Not Allowed", "text/plain", "Only GET", "" };
+        };
+        m_maxBody = 0;
+        return listenOnFreePort();
+    }
+
+    // The same, answering in a thread of its own until stop(): nothing to
+    // poll. Every method, with bodies of up to maxBody bytes. The handler runs
+    // in that thread, one request at a time; a browser slow to send its
+    // request holds up nobody else's.
+    std::string startInBackground(std::function<Response(const Request &)> handler, size_t maxBody = 0)
+    {
+        stop();
         m_handler = std::move(handler);
+        m_maxBody = maxBody;
+        const std::string url = listenOnFreePort();
+        if (url.empty()) {
+            return "";
+        }
+        if (pipe(m_wake) != 0) {
+            stop();
+            return "";
+        }
+        m_thread = std::thread([this] { serve(); });
+        return url;
+    }
+
+    // Not from the handler
+    void stop()
+    {
+        if (m_thread.joinable()) {
+            close(m_wake[1]); // seen by its poll
+            m_thread.join();
+            close(m_wake[0]);
+        }
+        if (m_fd != -1) {
+            close(m_fd);
+            m_fd = -1;
+        }
+    }
+
+    bool running() const { return m_fd != -1; }
+
+    // To poll, after start(); -1 when stopped
+    int fd() const { return m_fd; }
+
+    // A browser's request, answered
+    void accept()
+    {
+        Client client;
+        if (!take(&client)) {
+            return;
+        }
+        // Waiting a moment at most for it all
+        while (!answerIfComplete(client)) {
+            pollfd wait { client.fd, POLLIN, 0 };
+            if (poll(&wait, 1, 3000) <= 0 || !receive(client)) {
+                break;
+            }
+        }
+        close(client.fd);
+    }
+
+private:
+    using Clock = std::chrono::steady_clock;
+
+    static constexpr size_t MAX_HEADERS = 65536;
+    static constexpr size_t MAX_CLIENTS = 32;
+
+    struct Client {
+        int fd = -1;
+        std::string received;
+        Clock::time_point heard = Clock::now();
+    };
+
+    std::string listenOnFreePort()
+    {
         m_key = randomKey();
         if (m_key.empty()) {
             return "";
         }
         for (int port : { 8080, 8081, 8082 }) {
             m_fd = socket(AF_INET, SOCK_STREAM, 0);
+            fcntl(m_fd, F_SETFD, FD_CLOEXEC);
             const int yes = 1;
             setsockopt(m_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
             sockaddr_in where {};
@@ -215,88 +336,181 @@ public:
         return "";
     }
 
-    void stop()
+    // The background thread: every browser at once, until stop()
+    void serve()
     {
-        if (m_fd != -1) {
-            close(m_fd);
-            m_fd = -1;
+        std::vector<Client> clients;
+        for (;;) {
+            std::vector<pollfd> fds { { m_wake[0], POLLIN, 0 },
+                { clients.size() < MAX_CLIENTS ? m_fd : -1, POLLIN, 0 } };
+            for (const Client &client : clients) {
+                fds.push_back({ client.fd, POLLIN, 0 });
+            }
+            if (poll(fds.data(), nfds_t(fds.size()), clients.empty() ? -1 : 1000) < 0) {
+                continue; // a signal
+            }
+            if (fds[0].revents) {
+                break;
+            }
+            for (size_t i = 0; i < clients.size(); i++) {
+                Client &client = clients[i];
+                bool done = false;
+                if (fds[i + 2].revents) {
+                    done = !receive(client) || answerIfComplete(client);
+                } else {
+                    done = Clock::now() - client.heard > std::chrono::seconds(15);
+                }
+                if (done) {
+                    close(client.fd);
+                    client.fd = -1;
+                }
+            }
+            clients.erase(std::remove_if(clients.begin(), clients.end(), [](const Client &c) { return c.fd == -1; }),
+                clients.end());
+            if (fds[1].revents) {
+                Client client;
+                if (take(&client)) {
+                    clients.push_back(std::move(client));
+                }
+            }
+        }
+        for (const Client &client : clients) {
+            close(client.fd);
         }
     }
 
-    int fd() const { return m_fd; }
-
-    // A browser's request, answered
-    void accept()
+    // A browser that connected
+    bool take(Client *client)
     {
-        const int client = ::accept(m_fd, nullptr, nullptr);
-        if (client < 0) {
-            return;
+        client->fd = ::accept(m_fd, nullptr, nullptr);
+        if (client->fd < 0) {
+            return false;
         }
+        fcntl(client->fd, F_SETFD, FD_CLOEXEC);
 #ifdef SO_NOSIGPIPE
         // A closed browser tab mustn't kill the backend (macOS has no
         // MSG_NOSIGNAL)
         const int yes = 1;
-        setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof yes);
+        setsockopt(client->fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof yes);
 #endif
-        std::string request;
-        char buffer[4096];
-        // The request line and headers, waiting a moment at most
-        while (request.find("\r\n\r\n") == std::string::npos && request.size() < 65536) {
-            pollfd wait { client, POLLIN, 0 };
-            if (poll(&wait, 1, 3000) <= 0) {
-                break;
-            }
-            const ssize_t got = read(client, buffer, sizeof buffer);
-            if (got <= 0) {
-                break;
-            }
-            request.append(buffer, size_t(got));
+        // Nor one gone from the Wi-Fi hold it up
+        const timeval patience { 10, 0 };
+        setsockopt(client->fd, SOL_SOCKET, SO_SNDTIMEO, &patience, sizeof patience);
+        return true;
+    }
+
+    // What there is to read; false once there's nothing more
+    static bool receive(Client &client)
+    {
+        char buffer[65536];
+        const ssize_t got = read(client.fd, buffer, sizeof buffer);
+        if (got <= 0) {
+            return false;
         }
-        Response response;
-        std::string extraHeaders;
-        const size_t end = request.find("\r\n");
-        const std::string line = request.substr(0, end);
-        if (line.rfind("GET ", 0) != 0) {
-            response = { "405 Method Not Allowed", "text/plain", "Only GET", "" };
-        } else {
-            std::string target = line.substr(4, line.find(' ', 4) - 4);
-            const size_t question = target.find('?');
-            const std::string path = target.substr(0, question);
-            std::string query = question == std::string::npos ? "" : target.substr(question + 1);
-            if (hasCookie(request)) {
-                response = m_handler(urlDecoded(path), query);
-            } else if (takeKey(&query)) {
+        client.received.append(buffer, size_t(got));
+        client.heard = Clock::now();
+        return true;
+    }
+
+    // Answers a request once it's all there, or as soon as it's refused;
+    // false if more of it is needed
+    bool answerIfComplete(Client &client)
+    {
+        const std::string &received = client.received;
+        const size_t end = received.find("\r\n\r\n");
+        if (end == std::string::npos) {
+            return received.size() >= MAX_HEADERS; // dropped
+        }
+        const std::string headers = received.substr(0, end + 2);
+        Request request;
+        const std::string line = headers.substr(0, headers.find("\r\n"));
+        const size_t space = line.find(' ');
+        if (space == std::string::npos) {
+            return true;
+        }
+        request.method = line.substr(0, space);
+        const std::string target = line.substr(space + 1, line.find(' ', space + 1) - space - 1);
+        const size_t question = target.find('?');
+        const std::string path = target.substr(0, question);
+        request.query = question == std::string::npos ? "" : target.substr(question + 1);
+        if (!hasCookie(headers)) {
+            // Before its body is read
+            if (request.method == "GET" && takeKey(&request.query)) {
                 // The key traded for a cookie, and out of the address bar
-                response = { "303 See Other", "text/plain", "", "" };
                 const std::string back = path.size() > 0 && path[0] == '/' && path.rfind("//", 0) != 0 ? path : "/";
-                extraHeaders = "Location: " + back + (query.empty() ? "" : "?" + query) + "\r\nSet-Cookie: "
-                    + m_cookie + "=" + m_key + "; Path=/; HttpOnly; SameSite=Strict\r\n";
+                respond(client.fd, { "303 See Other", "text/plain", "", "" },
+                    "Location: " + back + (request.query.empty() ? "" : "?" + request.query) + "\r\nSet-Cookie: "
+                        + m_cookie + "=" + m_key + "; Path=/; HttpOnly; SameSite=Strict\r\n");
             } else {
-                response = { "403 Forbidden", "text/html; charset=utf-8",
+                respond(client.fd, { "403 Forbidden", "text/html; charset=utf-8",
                     "<!DOCTYPE html><meta name=viewport content=\"width=device-width\"><p>Open the address "
-                    "shown on the tablet, with its key.</p>", "" };
+                    "shown on the tablet, with its key.</p>", "" });
             }
+            return true;
         }
+        const unsigned long long length = strtoull(header(headers, "content-length").c_str(), nullptr, 10);
+        if (m_maxBody > 0 && length > m_maxBody) {
+            respond(client.fd, { "413 Payload Too Large", "text/plain", "Too large", "" });
+            return true;
+        }
+        if (m_maxBody > 0) {
+            if (received.size() - end - 4 < length) {
+                return false;
+            }
+            request.body = received.substr(end + 4, size_t(length));
+        }
+        request.path = urlDecoded(path);
+        request.contentType = header(headers, "content-type");
+        respond(client.fd, m_handler(request));
+        return true;
+    }
+
+    static void respond(int client, const Response &response, const std::string &extraHeaders = "")
+    {
         std::string head = "HTTP/1.1 " + response.status + "\r\nContent-Type: " + response.type
             + "\r\nContent-Length: " + std::to_string(response.body.size()) + "\r\nConnection: close\r\n"
             + "Cache-Control: no-store\r\n" + extraHeaders;
         if (!response.filename.empty()) {
-            head += "Content-Disposition: attachment; filename=\"" + safeFilename(response.filename) + "\"\r\n";
+            head += "Content-Disposition: attachment; filename=\"" + safeFilename(response.filename)
+                + "\"; filename*=UTF-8''" + urlEncoded(response.filename) + "\r\n";
         }
         head += "\r\n";
-        const std::string all = head + response.body;
-        for (size_t sent = 0; sent < all.size();) {
+        if (sendAll(client, head)) {
+            sendAll(client, response.body);
+        }
+    }
+
+    static bool sendAll(int client, const std::string &data)
+    {
+        for (size_t sent = 0; sent < data.size();) {
             // (a browser gone mustn't stop the backend with SIGPIPE)
-            const ssize_t wrote = send(client, all.data() + sent, all.size() - sent, MSG_NOSIGNAL);
+            const ssize_t wrote = send(client, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
             if (wrote <= 0) {
-                break;
+                return false;
             }
             sent += size_t(wrote);
         }
-        close(client);
+        return true;
     }
 
-private:
+    // A header's value, by its name in lower case, or ""
+    static std::string header(const std::string &headers, const char *name)
+    {
+        const size_t length = strlen(name);
+        size_t at = 0;
+        while ((at = headers.find("\r\n", at)) != std::string::npos) {
+            at += 2;
+            if (strncasecmp(headers.c_str() + at, name, length) == 0 && headers[at + length] == ':') {
+                size_t from = at + length + 1;
+                while (headers[from] == ' ') {
+                    from++;
+                }
+                return headers.substr(from, headers.find("\r\n", from) - from);
+            }
+        }
+        return "";
+    }
+
     // The key, compared in constant time
     bool isKey(const std::string &value) const
     {
@@ -311,30 +525,19 @@ private:
     }
 
     // Whether the request's Cookie header has this server's cookie
-    bool hasCookie(const std::string &request) const
+    bool hasCookie(const std::string &headers) const
     {
-        size_t at = 0;
-        while ((at = request.find("\r\n", at)) != std::string::npos) {
-            at += 2;
-            const size_t eol = request.find("\r\n", at);
-            const std::string header = request.substr(at, eol - at);
-            if (header.size() > 7 && strncasecmp(header.c_str(), "cookie:", 7) == 0) {
-                const std::string wanted = m_cookie + "=";
-                for (size_t i = 7; i < header.size();) {
-                    while (i < header.size() && (header[i] == ' ' || header[i] == ';')) {
-                        i++;
-                    }
-                    const size_t next = header.find(';', i);
-                    const std::string pair = header.substr(i, next - i);
-                    if (pair.rfind(wanted, 0) == 0 && isKey(pair.substr(wanted.size()))) {
-                        return true;
-                    }
-                    i = next == std::string::npos ? header.size() : next;
-                }
+        const std::string cookies = header(headers, "cookie"), wanted = m_cookie + "=";
+        for (size_t i = 0; i < cookies.size();) {
+            while (i < cookies.size() && (cookies[i] == ' ' || cookies[i] == ';')) {
+                i++;
             }
-            if (eol == std::string::npos) {
-                break;
+            const size_t next = std::min(cookies.find(';', i), cookies.size());
+            const std::string pair = cookies.substr(i, next - i);
+            if (pair.rfind(wanted, 0) == 0 && isKey(pair.substr(wanted.size()))) {
+                return true;
             }
+            i = next;
         }
         return false;
     }
@@ -375,7 +578,10 @@ private:
     }
 
     int m_fd = -1;
-    Handler m_handler;
+    int m_wake[2] = { -1, -1 }; // closed to end the thread
+    std::thread m_thread;
+    std::function<Response(const Request &)> m_handler;
+    size_t m_maxBody = 0;
     std::string m_key;
     std::string m_cookie;
 };
